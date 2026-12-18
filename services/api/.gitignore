@@ -1,0 +1,40 @@
+# Compiled output / Build
+/dist
+/build
+/tmp
+/out-tsc
+/bazel-out
+*.tsbuildinfo
+
+# Dependencies
+/node_modules
+.pnp
+.pnp.js
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Testing & coverage
+/coverage
+/.nyc_output
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+/.idea
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+*.swp
+*.swo
