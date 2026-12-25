@@ -1,132 +1,230 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+# SentinelAI — Ingestion API (`services/api`)
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+The Ingestion API is the HTTP entry point for **SentinelAI**. Its sole responsibility is to accept incident webhooks reliably, enforce strict payload validation and idempotency, emit native AWS telemetry, and decouple downstream AI analysis by enqueueing valid events into Amazon SQS.
 
-## Description
+It deliberately **does not** run LLM inference or talk to PostgreSQL directly—keeping request latency predictable and protecting downstream resources from traffic spikes.
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+---
 
-## Project setup
+## Architecture (Hexagonal / Ports & Adapters)
 
-```bash
-$ pnpm install
+Dependencies always point inward:
+
+```text
+presentation  -->  application  -->  domain  <--  infrastructure
+
+
+services/api/src/
+├── domain/                       # Pure business logic (zero framework/SDK deps)
+│   ├── entities/
+│   │   └── incident.entity.ts    # Incident entity & versioned SQS message mapper
+│   ├── errors/
+│   │   └── domain.errors.ts      # DomainError, InvalidIncidentError, DuplicateIncidentError
+│   ├── ports/
+│   │   ├── idempotency.port.ts   # tryAcquire(eventId, ttlSeconds): Promise<boolean>
+│   │   ├── incident-queue.port.ts# enqueue(message: IncidentQueueMessage): Promise<void>
+│   │   ├── observability.port.ts # Logs, EMF metrics, X-Ray subsegments, traceId
+│   │   └── index.ts
+│   └── index.ts
+│
+├── application/                  # Use cases & validation contracts
+│   ├── dtos/
+│   │   └── ingest-incident.dto.ts# Zod v4 schema (IngestIncidentSchema)
+│   └── use-cases/
+│       ├── ingest-incident.use-case.ts
+│       └── ingest-incident.use-case.spec.ts
+│
+├── infrastructure/               # Concrete AWS & framework adapters
+│   ├── observability/
+│   │   └── aws-observability.adapter.ts  # Powertools (Logger, Metrics EMF, Tracer X-Ray)
+│   ├── persistence/
+│   │   └── dynamo-idempotency.adapter.ts # [Pending] DynamoDB PutCommand + TTL
+│   └── messaging/
+│       └── sqs-incident-queue.adapter.ts # [Pending] SQS SendMessageCommand
+│
+└── presentation/                 # HTTP layer
+    └── incidents.controller.ts   # [Pending] POST /v1/incidents
 ```
 
-## Compile and run the project
+### Design Rules
 
-```bash
-# development
-$ pnpm run start
+Strict ESM ("type": "module"): Node 24 + TypeScript 6. All relative imports require explicit .js extensions and directory imports require /index.js.
 
-# watch mode
-$ pnpm run start:dev
+Dependency Rule: domain/ has zero imports from NestJS, Zod, AWS SDK v3, or Powertools.
 
-# production mode
-$ pnpm run start:prod
+DI Tokens: Ports expose Symbol tokens (IDEMPOTENCY_PORT, INCIDENT_QUEUE_PORT, OBSERVABILITY_PORT) so NestJS can inject adapters without polluting the domain layer.
+
+Testability: Business logic is tested in milliseconds with Vitest using in-memory mocks.
+
+## Request Flow (`POST /v1/incidents`)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Client as Microservice / Monitor
+    participant Ctrl as IncidentsController
+    participant Zod as IngestIncidentSchema
+    participant UC as IngestIncidentUseCase
+    participant Obs as AwsObservabilityAdapter
+    participant DDB as DynamoIdempotencyAdapter
+    participant SQS as SqsIncidentQueueAdapter
+
+    Client->>Ctrl: POST /v1/incidents (JSON)
+    Ctrl->>Zod: safeParse(body)
+    alt Invalid payload
+        Zod-->>Ctrl: ZodError
+        Ctrl-->>Client: 400 Bad Request
+    else Valid payload
+        Ctrl->>UC: execute(dto)
+        UC->>Obs: annotate(serviceName, severity)
+        UC->>Obs: traceAsync("idempotency.tryAcquire")
+        Obs->>DDB: tryAcquire(eventId, 86400)
+        alt Duplicate (ConditionalCheckFailedException)
+            DDB-->>UC: false
+            UC->>Obs: addMetric("DuplicateEventsFiltered", Count, 1)
+            UC->>Obs: flush()
+            UC-->>Ctrl: { status: "duplicate", eventId }
+            Ctrl-->>Client: 202 Accepted
+        else New incident
+            DDB-->>UC: true
+            UC->>UC: Incident.create(dto) + toQueueMessage(traceId)
+            UC->>Obs: traceAsync("sqs.enqueueIncident")
+            Obs->>SQS: enqueue(message)
+            SQS-->>UC: void
+            UC->>Obs: addMetric("IncidentsAccepted", Count, 1)
+            UC->>Obs: flush()
+            UC-->>Ctrl: { status: "accepted", incidentId, eventId }
+            Ctrl-->>Client: 202 Accepted
+        end
+    end
 ```
 
-## Run tests
+## HTTP Contract (`POST /v1/incidents`)
 
-```bash
-# unit tests
-$ pnpm run test
+### Request Body
 
-# e2e tests
-$ pnpm run test:e2e
-
-# test coverage
-$ pnpm run test:cov
+```json
+{
+  "eventId": "evt_01JFK89QXZ4M2N7P",
+  "source": "cloudwatch",
+  "serviceName": "payments-api",
+  "severity": "P1",
+  "title": "High 5xx error rate detected on /v1/charges",
+  "description": "Error rate exceeded 15% over 5 consecutive minutes.",
+  "timestamp": "2026-12-25T21:30:00Z",
+  "environment": "production",
+  "metadata": {
+    "region": "us-east-1",
+    "errorCode": "HTTP_504_GATEWAY_TIMEOUT"
+  }
+}
 ```
 
-## Deployment
+| Field | Type | Required | Constraints |
+|---|---|---|---|
+| eventId | string | Yes | Trimmed, 1–128 chars (idempotency key) |
+| source | string | Yes | Trimmed, 1–64 chars (normalized lowercase) |
+| serviceName | string | Yes | Trimmed, 1–100 chars (normalized lowercase) |
+| severity | enum | Yes | P1 \| P2 \| P3 \| P4 |
+| title | string | Yes | Trimmed, 1–200 chars |
+| description | string | Yes | Trimmed, 1–4000 chars |
+| timestamp | string | Yes | Valid ISO-8601 datetime (z.iso.datetime()) |
+| environment | string | No | Trimmed, 1–32 chars (defaults to `"production"`) |
+| metadata | object | No | `Record<string, unknown>` for raw provider context |
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+### Responses
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+**202 Accepted — New incident validated, reserved in DynamoDB, and enqueued to SQS**
 
-```bash
-$ pnpm install -g @nestjs/mau
-$ mau deploy
+```json
+{
+  "status": "accepted",
+  "incidentId": "<uuid>",
+  "eventId": "evt_01JFK89QXZ4M2N7P"
+}
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+**202 Accepted — Duplicate webhook filtered idempotently (not re-enqueued)**
 
-## Observability
-
-In production applications, observability is essential for understanding how your system behaves, detecting issues early, and maintaining reliable performance.
-
-[NestJS Observe](https://observe.nestjs.com) automatically instruments your NestJS application, giving you deep visibility into your system with minimal setup:
-
-- **Distributed tracing:** Follow requests across services and understand how they flow through your system.
-- **Waterfall analysis:** Visualize request execution and identify slow operations, bottlenecks, and unexpected delays.
-- **Performance analysis:** Analyze application performance in real time and quickly pinpoint areas that need optimization.
-- **Metrics:** Track key application and infrastructure metrics to understand system health and performance trends.
-- **Logging:** Centralize and correlate logs with traces and other telemetry to make debugging easier.
-- **Error tracking:** Detect errors quickly and investigate their root causes with the surrounding context.
-- **SLA monitoring:** Track service-level objectives and identify when your application is approaching or exceeding defined thresholds.
-- **Alarms and alerts:** Set up alerts for critical errors, performance degradation, SLA violations, and other anomalies so your team can react quickly.
-
-To add it to this project, run this and approve the code it prints at [observe.nestjs.com/link](https://observe.nestjs.com/link) - signing up for free if you have no account:
-
-```bash
-$ npx @nestjs/observe link
+```json
+{
+  "status": "duplicate",
+  "eventId": "evt_01JFK89QXZ4M2N7P"
+}
 ```
 
-It installs `@nestjs/observe`, wires it into `AppModule` and `main.ts`, and writes the app key and secret into `.env`, which every `nest start` script (`start`, `start:dev`, `start:debug`) then loads. In production, set `OBSERVE_APP_KEY` and `OBSERVE_APP_SECRET` in the environment instead.
+**400 Bad Request — Payload failed Zod schema validation (rejected before touching DynamoDB or SQS).**
 
-Or do it by hand:
+## Downstream SQS Contract (`schemaVersion: "1.0"`)
 
-```bash
-$ pnpm install @nestjs/observe
+Produced by Incident.toQueueMessage(traceId) and consumed by services/triage-worker:
+
+```json
+{
+  "schemaVersion": "1.0",
+  "incidentId": "550e8400-e29b-41d4-a716-446655440000",
+  "eventId": "evt_01JFK89QXZ4M2N7P",
+  "traceId": "1-676b2f1a-0a1b2c3d4e5f6a7b8c9d0e1f",
+  "source": "cloudwatch",
+  "serviceName": "payments-api",
+  "severity": "P1",
+  "title": "High 5xx error rate detected on /v1/charges",
+  "description": "Error rate exceeded 15% over 5 consecutive minutes.",
+  "environment": "production",
+  "metadata": { "region": "us-east-1" },
+  "occurredAt": "2026-12-25T21:30:00.000Z"
+}
 ```
 
-Then follow the [setup guide](https://docs.nestjs.com/observability/sdk) - it takes a single import and an app key.
+## Observability (`AwsObservabilityAdapter`)
 
-The free plan needs no payment details and covers 300,000 events a month. You can also browse the [live demo](https://www.observe-demo.nestjs.com/dashboard) first - the whole dashboard over a busy service's data, with nothing to install.
+Built on Powertools for AWS Lambda (@aws-lambda-powertools/logger, metrics, tracer):
 
-## Resources
+- **CloudWatch Logs (JSON):** Every log line automatically includes traceId, serviceName, and execution context.
+- **CloudWatch Metrics (EMF):** Flushed once per request inside `finally { this.observability.flush() }`.
+- **IncidentsAccepted** (Count)
+- **DuplicateEventsFiltered** (Count)
+- **EnqueueLatencyMs** (Milliseconds)
+- **AWS X-Ray:** Subsegments wrap idempotency.tryAcquire and sqs.enqueueIncident, annotated with eventId, incidentId, serviceName, and severity.
 
-Check out a few resources that may come in handy when working with NestJS:
+### CloudWatch Logs Insights Query
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Auto-instrument your application with [NestJS Observe](https://observe.nestjs.com). Distributed tracing, metrics, and logging made easy. Error tracking and performance monitoring for your NestJS applications.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+```sql
+fields @timestamp, level, message, traceId, eventId, incidentId, serviceName, severity
+| filter serviceName = "payments-api"
+| sort @timestamp desc
+| limit 50
+```
 
-## Support
+## Environment Variables
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+| Variable | Default / Example | Used by |
+|---|---|---|
+| SERVICE_NAME | sentinel-api | AwsObservabilityAdapter |
+| METRICS_NAMESPACE | SentinelAI | AwsObservabilityAdapter |
+| IDEMPOTENCY_TABLE_NAME | sentinel-idempotency | DynamoIdempotencyAdapter (pending) |
+| INCIDENTS_QUEUE_URL | https://sqs.us-east-1.amazonaws.com/... | SqsIncidentQueueAdapter (pending) |
+| PORT | 3000 | main.ts (local dev) |
 
-## Stay in touch
+## Current Status
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
+| Component | Status |
+|---|---|
+| Domain layer (Incident, errors, ports) | Done |
+| AwsObservabilityAdapter (Powertools) | Done |
+| Zod DTO (IngestIncidentSchema) | Done |
+| IngestIncidentUseCase + Vitest unit tests (3 passing) | Done |
+| DynamoIdempotencyAdapter (AWS SDK v3) | Pending |
+| SqsIncidentQueueAdapter (AWS SDK v3) | Pending |
+| IncidentsController (POST /v1/incidents) + DI wiring in AppModule | Pending |
 
-## License
+## Commands
 
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+```bash
+cd services/api
+pnpm test          # Run Vitest unit tests
+pnpm run lint      # Run Oxlint (--type-aware)
+pnpm run build     # Compile TypeScript (NestJS)
+pnpm run start:dev # Run locally in watch mode
+```
